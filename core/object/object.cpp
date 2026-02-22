@@ -2238,7 +2238,22 @@ StringName Object::get_class_name_for_extension(const GDExtension *p_library) co
 void Object::set_instance_binding(void *p_token, void *p_binding, const GDExtensionInstanceBindingCallbacks *p_callbacks) {
 	// This is only meant to be used on creation by the binder, but we also
 	// need to account for reloading (where the 'binding' will be cleared).
-	ERR_FAIL_COND(_instance_bindings != nullptr && _instance_bindings[0].binding != nullptr);
+	if (_instance_bindings != nullptr && _instance_bindings[0].binding != nullptr) {
+		// Slot 0 is already taken by another extension (cross-extension object creation).
+		// Add as a secondary binding at a new slot instead of failing.
+		MutexLock instance_binding_lock(_instance_binding_mutex);
+		uint32_t current_size = next_power_of_2(_instance_binding_count);
+		uint32_t new_size = next_power_of_2(_instance_binding_count + 1);
+		if (new_size > current_size) {
+			_instance_bindings = (InstanceBinding *)memrealloc(_instance_bindings, new_size * sizeof(InstanceBinding));
+		}
+		_instance_bindings[_instance_binding_count].binding = p_binding;
+		_instance_bindings[_instance_binding_count].free_callback = p_callbacks->free_callback;
+		_instance_bindings[_instance_binding_count].reference_callback = p_callbacks->reference_callback;
+		_instance_bindings[_instance_binding_count].token = p_token;
+		_instance_binding_count++;
+		return;
+	}
 	if (_instance_bindings == nullptr) {
 		_instance_bindings = (InstanceBinding *)memalloc(sizeof(InstanceBinding));
 		_instance_binding_count = 1;
