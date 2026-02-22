@@ -69,6 +69,29 @@ Vector<SharedObject> GDExtensionLibraryLoader::find_extension_dependencies(const
 	return dependencies_shared_objects;
 }
 
+Vector<String> GDExtensionLibraryLoader::find_plugin_dependencies(const String &p_path) {
+	Vector<String> plugin_dependencies;
+
+	Ref<ConfigFile> config;
+	config.instantiate();
+
+	Error err = config->load(p_path);
+	if (err != OK) {
+		return plugin_dependencies;
+	}
+
+	if (config->has_section("plugin_dependencies")) {
+		Vector<String> keys = config->get_section_keys("plugin_dependencies");
+		for (const String &key : keys) {
+			if (!key.is_empty()) {
+				plugin_dependencies.push_back(key);
+			}
+		}
+	}
+
+	return plugin_dependencies;
+}
+
 String GDExtensionLibraryLoader::find_extension_library(const String &p_path, Ref<ConfigFile> p_config, std::function<bool(String)> p_has_feature, PackedStringArray *r_tags) {
 	// First, check the explicit libraries.
 	if (p_config->has_section("libraries")) {

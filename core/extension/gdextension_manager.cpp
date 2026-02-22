@@ -37,6 +37,88 @@
 #include "core/io/file_access.h"
 #include "core/object/script_language.h"
 
+bool GDExtensionManager::_topo_sort_visit(
+		const String &p_path,
+		HashMap<String, Vector<String>> &p_dep_graph,
+		HashMap<String, VisitState> &p_state,
+		Vector<String> &r_sorted,
+		String &r_cycle_path) {
+	VisitState *state = p_state.getptr(p_path);
+	if (state == nullptr) {
+		return true;
+	}
+
+	if (*state == VisitState::VISITED) {
+		return true;
+	}
+
+	if (*state == VisitState::VISITING) {
+		r_cycle_path = p_path;
+		return false;
+	}
+
+	*state = VisitState::VISITING;
+
+	Vector<String> *deps = p_dep_graph.getptr(p_path);
+	if (deps) {
+		for (const String &dep : *deps) {
+			if (!_topo_sort_visit(dep, p_dep_graph, p_state, r_sorted, r_cycle_path)) {
+				// Build cycle path as recursion unwinds.
+				r_cycle_path = p_path + " -> " + r_cycle_path;
+				return false;
+			}
+		}
+	}
+
+	*state = VisitState::VISITED;
+	r_sorted.push_back(p_path);
+	return true;
+}
+
+Error GDExtensionManager::_resolve_load_order(const Vector<String> &p_extension_paths) {
+	load_order.clear();
+
+	// Build a set for quick lookup.
+	HashSet<String> path_set;
+	for (const String &path : p_extension_paths) {
+		path_set.insert(path);
+	}
+
+	// Build dependency graph.
+	HashMap<String, Vector<String>> dep_graph;
+	for (const String &path : p_extension_paths) {
+		Vector<String> deps = GDExtensionLibraryLoader::find_plugin_dependencies(path);
+		Vector<String> valid_deps;
+		for (const String &dep : deps) {
+			if (!path_set.has(dep)) {
+				ERR_FAIL_V_MSG(ERR_FILE_NOT_FOUND, vformat("GDExtension '%s' declares plugin dependency '%s' which is not registered in the project.", path, dep));
+			}
+			valid_deps.push_back(dep);
+		}
+		dep_graph[path] = valid_deps;
+	}
+
+	// Initialize visit state.
+	HashMap<String, VisitState> state;
+	for (const String &path : p_extension_paths) {
+		state[path] = VisitState::UNVISITED;
+	}
+
+	// Topological sort — visit in original file order for stability.
+	Vector<String> sorted;
+	for (const String &path : p_extension_paths) {
+		if (state[path] == VisitState::UNVISITED) {
+			String cycle_path;
+			if (!_topo_sort_visit(path, dep_graph, state, sorted, cycle_path)) {
+				ERR_FAIL_V_MSG(ERR_CYCLIC_LINK, vformat("Circular dependency in GDExtensions: %s", cycle_path));
+			}
+		}
+	}
+
+	load_order = sorted;
+	return OK;
+}
+
 GDExtensionManager::LoadStatus GDExtensionManager::_load_extension_internal(const Ref<GDExtension> &p_extension, bool p_first_load) {
 	if (level >= 0) { // Already initialized up to some level.
 		int32_t minimum_level = 0;
@@ -262,11 +344,15 @@ void GDExtensionManager::initialize_extensions(GDExtension::InitializationLevel 
 	}
 
 	ERR_FAIL_COND(int32_t(p_level) - 1 != level);
-	for (KeyValue<String, Ref<GDExtension>> &E : gdextension_map) {
-		E.value->initialize_library(p_level);
+	for (const String &path : load_order) {
+		if (!gdextension_map.has(path)) {
+			continue;
+		}
+		Ref<GDExtension> &ext = gdextension_map[path];
+		ext->initialize_library(p_level);
 
 		if (p_level == GDExtension::INITIALIZATION_LEVEL_EDITOR) {
-			for (const KeyValue<String, String> &kv : E.value->class_icon_paths) {
+			for (const KeyValue<String, String> &kv : ext->class_icon_paths) {
 				gdextension_class_icon_paths[kv.key] = kv.value;
 			}
 		}
@@ -280,8 +366,12 @@ void GDExtensionManager::deinitialize_extensions(GDExtension::InitializationLeve
 	}
 
 	ERR_FAIL_COND(int32_t(p_level) != level);
-	for (KeyValue<String, Ref<GDExtension>> &E : gdextension_map) {
-		E.value->deinitialize_library(p_level);
+	// Deinitialize in reverse load order — dependencies deinit last.
+	for (int i = load_order.size() - 1; i >= 0; i--) {
+		if (!gdextension_map.has(load_order[i])) {
+			continue;
+		}
+		gdextension_map[load_order[i]]->deinitialize_library(p_level);
 	}
 	level = int32_t(p_level) - 1;
 }
@@ -321,12 +411,25 @@ void GDExtensionManager::load_extensions() {
 		return;
 	}
 
+	// First pass: collect all extension paths.
+	Vector<String> extension_paths;
 	Ref<FileAccess> f = FileAccess::open(GDExtension::get_extension_list_config_file(), FileAccess::READ);
 	while (f.is_valid() && !f->eof_reached()) {
 		String s = f->get_line().strip_edges();
 		if (!s.is_empty()) {
-			LoadStatus err = load_extension(s);
-			ERR_CONTINUE_MSG(err == LOAD_STATUS_FAILED, vformat("Error loading extension: '%s'.", s));
+			extension_paths.push_back(s);
+		}
+	}
+
+	// Resolve load order based on plugin_dependencies.
+	if (!extension_paths.is_empty()) {
+		Error resolve_err = _resolve_load_order(extension_paths);
+		ERR_FAIL_COND_MSG(resolve_err != OK, "Failed to resolve GDExtension load order.");
+
+		// Load in dependency order.
+		for (const String &path : load_order) {
+			LoadStatus err = load_extension(path);
+			ERR_CONTINUE_MSG(err == LOAD_STATUS_FAILED, vformat("Error loading extension: '%s'.", path));
 		}
 	}
 
@@ -339,14 +442,18 @@ void GDExtensionManager::reload_extensions() {
 		return;
 	}
 	bool reloaded = false;
-	for (const KeyValue<String, Ref<GDExtension>> &E : gdextension_map) {
-		if (!E.value->is_reloadable()) {
+	for (const String &path : load_order) {
+		if (!gdextension_map.has(path)) {
+			continue;
+		}
+		const Ref<GDExtension> &ext = gdextension_map[path];
+		if (!ext->is_reloadable()) {
 			continue;
 		}
 
-		if (E.value->has_library_changed()) {
+		if (ext->has_library_changed()) {
 			reloaded = true;
-			reload_extension(E.value->get_path());
+			reload_extension(ext->get_path());
 		}
 	}
 
@@ -412,6 +519,15 @@ bool GDExtensionManager::ensure_extensions_loaded(const HashSet<String> &p_exten
 		}
 	}
 
+	// Re-resolve load order after changes.
+	if (extensions_added.size() || extensions_removed.size()) {
+		Vector<String> current_paths;
+		for (const KeyValue<String, Ref<GDExtension>> &E : gdextension_map) {
+			current_paths.push_back(E.key);
+		}
+		_resolve_load_order(current_paths);
+	}
+
 #ifdef TOOLS_ENABLED
 	if (extensions_added.size() || extensions_removed.size()) {
 		// Emitting extensions_reloaded so EditorNode can reload Inspector and regenerate documentation.
@@ -428,8 +544,11 @@ bool GDExtensionManager::ensure_extensions_loaded(const HashSet<String> &p_exten
 void GDExtensionManager::startup() {
 	startup_callback_called = true;
 
-	for (const KeyValue<String, Ref<GDExtension>> &E : gdextension_map) {
-		const Ref<GDExtension> &extension = E.value;
+	for (const String &path : load_order) {
+		if (!gdextension_map.has(path)) {
+			continue;
+		}
+		const Ref<GDExtension> &extension = gdextension_map[path];
 		if (extension->startup_callback) {
 			extension->startup_callback();
 		}
@@ -439,8 +558,12 @@ void GDExtensionManager::startup() {
 void GDExtensionManager::shutdown() {
 	shutdown_callback_called = true;
 
-	for (const KeyValue<String, Ref<GDExtension>> &E : gdextension_map) {
-		const Ref<GDExtension> &extension = E.value;
+	// Shutdown in reverse load order — dependencies shut down last.
+	for (int i = load_order.size() - 1; i >= 0; i--) {
+		if (!gdextension_map.has(load_order[i])) {
+			continue;
+		}
+		const Ref<GDExtension> &extension = gdextension_map[load_order[i]];
 		if (extension->shutdown_callback) {
 			extension->shutdown_callback();
 		}
@@ -448,8 +571,11 @@ void GDExtensionManager::shutdown() {
 }
 
 void GDExtensionManager::frame() {
-	for (const KeyValue<String, Ref<GDExtension>> &E : gdextension_map) {
-		const Ref<GDExtension> &extension = E.value;
+	for (const String &path : load_order) {
+		if (!gdextension_map.has(path)) {
+			continue;
+		}
+		const Ref<GDExtension> &extension = gdextension_map[path];
 		if (extension->frame_callback) {
 			extension->frame_callback();
 		}

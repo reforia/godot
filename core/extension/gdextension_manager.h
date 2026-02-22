@@ -59,6 +59,19 @@ public:
 	};
 
 private:
+	Vector<String> load_order;
+
+	enum class VisitState { UNVISITED, VISITING, VISITED };
+
+	bool _topo_sort_visit(
+			const String &p_path,
+			HashMap<String, Vector<String>> &p_dep_graph,
+			HashMap<String, VisitState> &p_state,
+			Vector<String> &r_sorted,
+			String &r_cycle_path);
+
+	Error _resolve_load_order(const Vector<String> &p_extension_paths);
+
 	LoadStatus _load_extension_internal(const Ref<GDExtension> &p_extension, bool p_first_load);
 	void _finish_load_extension(const Ref<GDExtension> &p_extension);
 	LoadStatus _unload_extension_internal(const Ref<GDExtension> &p_extension);
